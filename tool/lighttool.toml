@@ -1,9 +1,9 @@
 [tool]
 id = "io.github.sevgjan.sudoku"
 label = "Sudoku"
-versionCode = 2
-versionName = "0.1.1"
-permissions = []
+versionCode = 3
+versionName = "0.2.0"
+permissions = ["android.permission.VIBRATE"]
 capabilities = []
 serverPackage = "com.lightos"
 orientation = "portrait"

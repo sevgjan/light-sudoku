@@ -30,9 +30,14 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewModelScope
 import com.thelightphone.sdk.InitialScreen
 import com.thelightphone.sdk.LightScreen
+import com.thelightphone.sdk.LightVibrationUsage
+import com.thelightphone.sdk.LightVibrationWaveform
+import com.thelightphone.sdk.LightVibrator
 import com.thelightphone.sdk.LightViewModel
 import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.SimpleLightScreen
+import com.thelightphone.sdk.refreshHapticsEnabled
+import com.thelightphone.sdk.vibrationAmplitudesOf
 import com.thelightphone.sdk.ui.LightBarButton
 import com.thelightphone.sdk.ui.LightBottomBar
 import com.thelightphone.sdk.ui.LightIcons
@@ -57,9 +62,22 @@ import java.time.LocalTime
 import java.time.format.TextStyle
 import java.util.Locale
 import kotlin.random.Random
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
-class PuzzleViewModel(private val store: PuzzleStore) : LightViewModel<Unit>() {
+/** Two short buzzes for a wrong digit, distinct from the single tap click. */
+private val MISTAKE_BUZZ = LightVibrationWaveform(
+    durations = listOf(70.milliseconds, 80.milliseconds, 70.milliseconds),
+    amplitudes = vibrationAmplitudesOf(255, 0, 255),
+)
+
+/** One long buzz when the third mistake ends the game. */
+private val GAME_OVER_BUZZ = LightVibrationWaveform(
+    durations = listOf(400.milliseconds),
+    amplitudes = vibrationAmplitudesOf(255),
+)
+
+class PuzzleViewModel(private val store: PuzzleStore, private val vibrator: LightVibrator) : LightViewModel<Unit>() {
     /** The game on screen: today's daily, or a replay/practice round on top of it. */
     val game = MutableStateFlow<Game?>(null)
     val stats = MutableStateFlow(Stats())
@@ -69,6 +87,8 @@ class PuzzleViewModel(private val store: PuzzleStore) : LightViewModel<Unit>() {
     val history = MutableStateFlow<List<Game>>(emptyList())
     private var daily: Game? = null
     private var ticker: Job? = null
+    /** The user's LightOS haptics setting; mistake buzzes follow it like tap clicks do. */
+    private var hapticsOn = true
 
     override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
         viewModelScope.launch {
@@ -81,6 +101,7 @@ class PuzzleViewModel(private val store: PuzzleStore) : LightViewModel<Unit>() {
             }
             stats.value = store.loadStats()
             startTicker()
+            refreshHapticsEnabled()?.let { hapticsOn = it }
         }
     }
 
@@ -99,7 +120,7 @@ class PuzzleViewModel(private val store: PuzzleStore) : LightViewModel<Unit>() {
             while (isActive) {
                 delay(1.seconds)
                 val current = game.value ?: continue
-                if (!current.solved) set(current.copy(elapsedSeconds = current.elapsedSeconds + 1))
+                if (!current.finished) set(current.copy(elapsedSeconds = current.elapsedSeconds + 1))
             }
         }
     }
@@ -123,7 +144,14 @@ class PuzzleViewModel(private val store: PuzzleStore) : LightViewModel<Unit>() {
         notesMode.value = !notesMode.value
     }
 
-    fun input(digit: Int) = update { game, cell -> game.enter(cell, digit, notesMode.value) }
+    fun input(digit: Int) {
+        val before = game.value?.mistakes ?: return
+        update { game, cell -> game.enter(cell, digit, notesMode.value) }
+        val after = game.value ?: return
+        if (after.mistakes > before && hapticsOn) {
+            vibrator.vibrate(if (after.failed) GAME_OVER_BUZZ else MISTAKE_BUZZ, LightVibrationUsage.Touch)
+        }
+    }
 
     fun erase() = update { game, cell -> game.erase(cell) }
 
@@ -131,9 +159,10 @@ class PuzzleViewModel(private val store: PuzzleStore) : LightViewModel<Unit>() {
     fun undo() {
         val current = game.value ?: return
         val previous = history.value.lastOrNull() ?: return
-        if (current.undosLeft <= 0 || current.solved) return
+        if (current.undosLeft <= 0 || current.finished) return
         history.value = history.value.dropLast(1)
-        commit(previous.copy(elapsedSeconds = current.elapsedSeconds, undosLeft = current.undosLeft - 1))
+        // Undo takes back the move, not the mistake it cost.
+        commit(previous.copy(elapsedSeconds = current.elapsedSeconds, undosLeft = current.undosLeft - 1, mistakes = current.mistakes))
     }
 
     /** Not reachable from the UI for now; kept for when REPLAY comes back. Plays the puzzle on screen again from a blank board, without touching the daily result. */
@@ -155,7 +184,7 @@ class PuzzleViewModel(private val store: PuzzleStore) : LightViewModel<Unit>() {
 
     private val volumeDownPresses = ArrayDeque<Long>()
 
-    /** Hidden bypass: three volume-down presses within [TRIPLE_PRESS_MS] on a solved screen start a practice round. */
+    /** Hidden bypass: three volume-down presses within [TRIPLE_PRESS_MS] on a finished screen start a practice round. */
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         if (!isPracticeKey(keyCode)) return super.onKeyDown(keyCode, event)
         if (event.repeatCount > 0) return true
@@ -168,11 +197,11 @@ class PuzzleViewModel(private val store: PuzzleStore) : LightViewModel<Unit>() {
         return true
     }
 
-    // Consumed too, so LightOS doesn't open its volume overlay over the solved screen.
+    // Consumed too, so LightOS doesn't open its volume overlay over the finished screen.
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean =
         isPracticeKey(keyCode) || super.onKeyUp(keyCode, event)
 
-    private fun isPracticeKey(keyCode: Int) = keyCode == KeyEvent.KEYCODE_VOLUME_DOWN && game.value?.solved == true
+    private fun isPracticeKey(keyCode: Int) = keyCode == KeyEvent.KEYCODE_VOLUME_DOWN && game.value?.finished == true
 
     private fun startExtra(extra: Game) {
         show(extra)
@@ -201,9 +230,9 @@ class PuzzleViewModel(private val store: PuzzleStore) : LightViewModel<Unit>() {
         set(next)
         viewModelScope.launch {
             store.save(next)
-            if (next.solved) {
+            if (next.finished) {
                 ticker?.cancel()
-                if (next.mode == Mode.DAILY) {
+                if (next.solved && next.mode == Mode.DAILY) {
                     stats.value = stats.value.solved(next.day, next.elapsedSeconds).also { store.saveStats(it) }
                 }
             }
@@ -214,11 +243,11 @@ class PuzzleViewModel(private val store: PuzzleStore) : LightViewModel<Unit>() {
 private const val TRIPLE_PRESS_MS = 1500L
 
 @InitialScreen
-class HomeScreen(sealedActivity: SealedLightActivity) : LightScreen<Unit, PuzzleViewModel>(sealedActivity) {
+class HomeScreen(private val sealedActivity: SealedLightActivity) : LightScreen<Unit, PuzzleViewModel>(sealedActivity) {
     override val viewModelClass: Class<PuzzleViewModel>
         get() = PuzzleViewModel::class.java
 
-    override fun createViewModel() = PuzzleViewModel(PuzzleStore(lightContext.dataStore))
+    override fun createViewModel() = PuzzleViewModel(PuzzleStore(lightContext.dataStore), sealedActivity.vibrator)
 
     @Composable
     override fun Content() {
@@ -248,12 +277,12 @@ class HomeScreen(sealedActivity: SealedLightActivity) : LightScreen<Unit, Puzzle
                         LightTopBar(center = LightTopBarCenter.Text(title))
                         Box(Modifier.weight(1f).fillMaxWidth())
                     }
-                    current.solved -> {
+                    current.finished -> {
                         LightTopBar(
                             leftButton = if (current.mode == Mode.DAILY) null else LightBarButton.LightIcon(LightIcons.CLOSE, onClick = close),
                             center = LightTopBarCenter.Text(title),
                         )
-                        SolvedView(current, stats, Modifier.weight(1f))
+                        FinishedView(current, stats, Modifier.weight(1f))
                     }
                     else -> {
                         LightTopBar(
@@ -261,7 +290,7 @@ class HomeScreen(sealedActivity: SealedLightActivity) : LightScreen<Unit, Puzzle
                             center = if (notesMode) {
                                 LightTopBarCenter.TwoLineDetail("Notes mode on", "Numbers are added as notes only")
                             } else {
-                                LightTopBarCenter.Text(title)
+                                LightTopBarCenter.TwoLineDetail(title, "Mistakes ${current.mistakes} of ${Game.MAX_MISTAKES}")
                             },
                         )
                         BoxWithConstraints(
@@ -343,10 +372,13 @@ private fun Cell(game: Game, cell: Int, isSelected: Boolean, size: Dp, onSelect:
     ) {
         val value = game.valueAt(cell)
         if (value != 0) {
+            // Wrong digits are crossed out and kept at full strength so they stand out from correct entries.
+            val wrong = game.isWrong(cell)
             LightText(
                 text = value.toString(),
                 variant = LightTextVariant.Subheading,
-                lighten = !game.isGiven(cell) && !isSelected,
+                lighten = !game.isGiven(cell) && !wrong && !isSelected,
+                strikethrough = wrong,
                 color = textColor,
             )
         } else if (game.notes[cell] != 0) {
@@ -387,7 +419,7 @@ private fun DigitPad(notesMode: Boolean, onDigit: (Int) -> Unit) {
 }
 
 @Composable
-private fun SolvedView(game: Game, stats: Stats, modifier: Modifier = Modifier) {
+private fun FinishedView(game: Game, stats: Stats, modifier: Modifier = Modifier) {
     var now by remember { mutableStateOf(LocalTime.now()) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -399,13 +431,25 @@ private fun SolvedView(game: Game, stats: Stats, modifier: Modifier = Modifier) 
     val streak = stats.current(game.day)
     Box(modifier = modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            LightText(text = "Solved", variant = LightTextVariant.Title)
+            // "Out of mistakes" wraps at Title size, so the loss uses Heading.
             LightText(
-                text = "in ${formatDuration(game.elapsedSeconds)}",
+                text = if (game.solved) "Solved" else "Out of mistakes",
+                variant = if (game.solved) LightTextVariant.Title else LightTextVariant.Heading,
+                align = TextAlign.Center,
+            )
+            LightText(
+                text = if (game.solved) "in ${formatDuration(game.elapsedSeconds)}" else "${Game.MAX_MISTAKES} wrong numbers",
                 variant = LightTextVariant.Copy,
                 modifier = Modifier.padding(top = 0.5f.gridUnitsAsDp()),
             )
-            if (game.mode == Mode.DAILY) {
+            if (game.mode == Mode.DAILY && game.failed) {
+                LightText(
+                    text = if (streak > 0) "$streak day streak ends" else "no streak today",
+                    variant = LightTextVariant.Copy,
+                    lighten = true,
+                    modifier = Modifier.padding(top = 1.5f.gridUnitsAsDp()),
+                )
+            } else if (game.mode == Mode.DAILY) {
                 LightText(
                     text = if (streak == 1) "1 day streak" else "$streak day streak",
                     variant = LightTextVariant.Copy,

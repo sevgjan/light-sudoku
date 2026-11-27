@@ -17,29 +17,46 @@ data class Game(
     val solved: Boolean = false,
     val mode: Mode = Mode.DAILY,
     val undosLeft: Int = MAX_UNDOS,
+    /** Wrong digits placed so far; the game is lost at [MAX_MISTAKES]. */
+    val mistakes: Int = 0,
 ) {
+    val failed: Boolean get() = mistakes >= MAX_MISTAKES
+
+    /** Solved or out of mistakes: the board no longer takes input. */
+    val finished: Boolean get() = solved || failed
+
     fun valueAt(cell: Int): Int = givens[cell].takeIf { it != 0 } ?: entries[cell]
 
     fun isGiven(cell: Int): Boolean = givens[cell] != 0
 
+    /** A placed digit that doesn't match the solution. */
+    fun isWrong(cell: Int): Boolean = entries[cell] != 0 && entries[cell] != solution[cell]
+
+    /** Correct digits are locked in, like givens. */
+    fun isLocked(cell: Int): Boolean = isGiven(cell) || (entries[cell] != 0 && !isWrong(cell))
+
     fun enter(cell: Int, digit: Int, asNote: Boolean): Game {
-        if (isGiven(cell) || solved) return this
+        if (isLocked(cell) || finished) return this
         if (asNote) {
             if (entries[cell] != 0) return this
             val toggled = notes[cell] xor (1 shl (digit - 1))
             return copy(notes = notes.replaced(cell, toggled))
         }
-        val value = if (entries[cell] == digit) 0 else digit
-        // Placing a digit clears it from the notes of every peer.
-        val cleared = if (value == 0) notes else notes.mapIndexed { i, mask ->
+        if (entries[cell] == digit) return this
+        if (digit != solution[cell]) {
+            // A wrong digit stays on the board, marked, and costs a mistake. Notes are left alone.
+            return copy(entries = entries.replaced(cell, digit), mistakes = mistakes + 1)
+        }
+        // A correct digit clears itself from the notes of every peer.
+        val cleared = notes.mapIndexed { i, mask ->
             if (i == cell) 0 else if (i in Sudoku.peers[cell]) mask and (1 shl (digit - 1)).inv() else mask
         }
-        val next = copy(entries = entries.replaced(cell, value), notes = cleared)
+        val next = copy(entries = entries.replaced(cell, digit), notes = cleared)
         return next.copy(solved = next.isComplete())
     }
 
     fun erase(cell: Int): Game =
-        if (isGiven(cell) || solved) this else copy(entries = entries.replaced(cell, 0), notes = notes.replaced(cell, 0))
+        if (isLocked(cell) || finished) this else copy(entries = entries.replaced(cell, 0), notes = notes.replaced(cell, 0))
 
     fun isComplete(): Boolean = (0 until Sudoku.SIZE).all { valueAt(it) == solution[it] }
 
@@ -50,6 +67,7 @@ data class Game(
 
     companion object {
         const val MAX_UNDOS = 3
+        const val MAX_MISTAKES = 3
 
         fun new(day: Long, puzzle: Puzzle, mode: Mode = Mode.DAILY) =
             Game(day, puzzle.givens.toList(), puzzle.solution.toList(), mode = mode)

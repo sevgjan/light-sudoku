@@ -59,12 +59,45 @@ class SudokuTest {
             val first = cells.first()
             first to cells.first { it != first && it in Sudoku.peers[first] }
         }
-        game = game.enter(b, 5, asNote = true)
-        assertTrue(game.hasNote(b, 5))
-        game = game.enter(a, 5, asNote = false)
-        assertFalse(game.hasNote(b, 5))
-        game = game.enter(a, 5, asNote = false)
-        assertEquals(0, game.entries[a])
+        val digit = puzzle.solution[a]
+        game = game.enter(b, digit, asNote = true)
+        assertTrue(game.hasNote(b, digit))
+        game = game.enter(a, digit, asNote = false)
+        assertFalse(game.hasNote(b, digit))
+        // A correct digit is locked in.
+        assertEquals(game, game.erase(a))
+        assertEquals(game, game.enter(a, digit % 9 + 1, asNote = false))
+    }
+
+    @Test
+    fun wrongDigitCountsAMistakeAndCanBeReplaced() {
+        val puzzle = Sudoku.generate(Random(5), clues = 40)
+        val cell = (0 until Sudoku.SIZE).first { puzzle.givens[it] == 0 }
+        val wrong = puzzle.solution[cell] % 9 + 1
+        var game = Game.new(day = 1, puzzle = puzzle).enter(cell, wrong, asNote = false)
+        assertTrue(game.isWrong(cell))
+        assertEquals(1, game.mistakes)
+        // Tapping the same wrong digit again doesn't cost another mistake.
+        assertEquals(game, game.enter(cell, wrong, asNote = false))
+        game = game.erase(cell)
+        assertEquals(0, game.entries[cell])
+        assertEquals(1, game.mistakes)
+        game = game.enter(cell, puzzle.solution[cell], asNote = false)
+        assertFalse(game.isWrong(cell))
+        assertEquals(1, game.mistakes)
+    }
+
+    @Test
+    fun threeMistakesEndTheGame() {
+        val puzzle = Sudoku.generate(Random(6), clues = 40)
+        val cell = (0 until Sudoku.SIZE).first { puzzle.givens[it] == 0 }
+        val wrongs = (1..9).filter { it != puzzle.solution[cell] }.take(Game.MAX_MISTAKES)
+        var game = Game.new(day = 1, puzzle = puzzle)
+        wrongs.forEach { game = game.enter(cell, it, asNote = false) }
+        assertTrue(game.failed)
+        assertTrue(game.finished)
+        assertFalse(game.solved)
+        assertEquals(game, game.enter(cell, puzzle.solution[cell], asNote = false))
     }
 
     @Test
