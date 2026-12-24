@@ -26,3 +26,7 @@ This repo holds only the `tool/` module. Copy it into a checkout of [light-sdk](
 ```sh
 ./gradlew :tool:testDebugUnitTest :tool:assembleRelease
 ```
+
+---
+
+More tools for the Light Phone III: [lp3.sevgjan.dev](https://lp3.sevgjan.dev)
